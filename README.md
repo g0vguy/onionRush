@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.svg" alt="onionRush — parallel multi-circuit downloader &amp; uploader over Tor" width="680">
+</p>
+
 # onionRush 🧅
 
 Parallel multi-circuit downloader and uploader over Tor for high-speed anonymous file transfers.
