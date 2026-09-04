@@ -13,6 +13,11 @@ use tracing::{error, info, warn};
 
 const STALL_TIMEOUT: Duration = Duration::from_secs(20);
 
+enum ChunkError {
+    Permanent(anyhow::Error),
+    Transient(anyhow::Error),
+}
+
 pub async fn download_chunk(
     args: &DownloadArgs,
     url: &str,
@@ -57,8 +62,14 @@ pub async fn download_chunk(
             Ok(()) => {
                 pb.finish_with_message("[+] done");
                 return Ok(());
-            },
-            Err(e) => {
+            }
+            Err(ChunkError::Permanent(e)) => {
+                let err_msg = format!("chunk {} permanent failure, not retrying: {}", chunk.index, e);
+                pb.finish_with_message(format!("[-] failed (permanent): {}", e));
+                error!("[-] {}", err_msg);
+                return Err(e);
+            }
+            Err(ChunkError::Transient(e)) => {
                 let err_msg = format!("chunk {} retry {}/{}: {}", chunk.index, attempt, retries, e);
                 pb.set_message(err_msg.clone());
                 warn!("[!] {}", err_msg);
@@ -91,6 +102,7 @@ fn backoff_delay(attempt: u32) -> Duration {
     Duration::from_secs_f64(jittered)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn attempt_chunk(
     client: &reqwest::Client,
     url: &str,
@@ -101,7 +113,7 @@ async fn attempt_chunk(
     pb: &ProgressBar,
     total_written: &mut u64,
     args: &DownloadArgs,
-) -> Result<()> {
+) -> Result<(), ChunkError> {
     let mut req = client
         .get(url)
         .header(reqwest::header::RANGE, range)
@@ -131,15 +143,34 @@ async fn attempt_chunk(
     let resp = req
         .send()
         .await
-        .map_err(|e| anyhow!("request failed: {}", e))?;
+        .map_err(|e| ChunkError::Transient(anyhow!("request failed: {}", e)))?;
 
     let status = resp.status();
-    if status != reqwest::StatusCode::PARTIAL_CONTENT && status != reqwest::StatusCode::OK {
-        return Err(anyhow!("expected 206 or 200, got {}", status));
+
+    // Server is actively refusing this request; a fresh circuit / retry won't
+    // change that, so don't waste the retry budget or wait through backoff.
+    if status == reqwest::StatusCode::UNAUTHORIZED
+        || status == reqwest::StatusCode::FORBIDDEN
+        || status == reqwest::StatusCode::NOT_FOUND
+    {
+        return Err(ChunkError::Permanent(anyhow!(
+            "server returned {} for this range",
+            status
+        )));
     }
 
-    let mut file = OpenOptions::new().write(true).open(out_path).await?;
-    file.seek(SeekFrom::Start(start_byte)).await?;
+    if status != reqwest::StatusCode::PARTIAL_CONTENT && status != reqwest::StatusCode::OK {
+        return Err(ChunkError::Transient(anyhow!("expected 206 or 200, got {}", status)));
+    }
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .open(out_path)
+        .await
+        .map_err(|e| ChunkError::Transient(anyhow!("could not open output file: {}", e)))?;
+    file.seek(SeekFrom::Start(start_byte))
+        .await
+        .map_err(|e| ChunkError::Transient(anyhow!("could not seek output file: {}", e)))?;
 
     let expected = chunk.end - start_byte + 1;
     let mut written = 0u64;
@@ -147,30 +178,44 @@ async fn attempt_chunk(
 
     loop {
         let next = match tokio::time::timeout(STALL_TIMEOUT, stream.next()).await {
-            Ok(Some(result)) => result.map_err(|e| anyhow!("stream error: {}", e))?,
+            Ok(Some(result)) => {
+                result.map_err(|e| ChunkError::Transient(anyhow!("stream error: {}", e)))?
+            }
             Ok(None) => break, // stream ended normally
             Err(_) => {
-                return Err(anyhow!(
+                return Err(ChunkError::Transient(anyhow!(
                     "data stall: no data received in {}s",
                     STALL_TIMEOUT.as_secs()
-                ))
+                )))
             }
         };
 
-        file.write_all(&next).await?;
+        file.write_all(&next)
+            .await
+            .map_err(|e| ChunkError::Transient(anyhow!("write failed: {}", e)))?;
         written += next.len() as u64;
         *total_written += next.len() as u64;
         pb.inc(next.len() as u64);
 
         if written > expected {
-            return Err(anyhow!("received more data than expected: {} > {}", written, expected));
+            return Err(ChunkError::Transient(anyhow!(
+                "received more data than expected: {} > {}",
+                written,
+                expected
+            )));
         }
     }
 
-    file.sync_all().await?;
+    file.sync_all()
+        .await
+        .map_err(|e| ChunkError::Transient(anyhow!("fsync failed: {}", e)))?;
 
     if written != expected {
-        return Err(anyhow!("incomplete: got {} of {} bytes", written, expected));
+        return Err(ChunkError::Transient(anyhow!(
+            "incomplete: got {} of {} bytes",
+            written,
+            expected
+        )));
     }
 
     Ok(())

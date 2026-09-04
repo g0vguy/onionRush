@@ -1,5 +1,6 @@
 use crate::args::UploadArgs;
 use crate::proxy;
+use crate::upload_resume::UploadManifest;
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use rand::seq::SliceRandom;
@@ -7,10 +8,11 @@ use rand::Rng;
 use reqwest::multipart::{Form, Part};
 use reqwest::Client;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Mutex;
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
 
@@ -29,16 +31,21 @@ enum Schedule {
 }
 
 enum FormField {
-    File(String, Part),
+    File(String, Box<Part>),
     Text(String, String),
 }
 
 pub async fn upload_file(args: &UploadArgs) -> Result<()> {
     if !args.skip_isolation_check {
-        verify_socks_isolation(&args.socks).await?;
+        let isolated = proxy::verify_isolation(&args.socks()).await?;
+        if !isolated {
+            warn!("[!] Continuing despite failed isolation check. Use --skip-isolation-check to silence this.");
+        }
     }
 
     let mut file_path_str = args.file.clone();
+    let resume_eligible = !args.no_resume && !args.strip_metadata;
+
     if args.strip_metadata {
         file_path_str = strip_file_metadata(&args.file).await?;
     } else {
@@ -53,17 +60,89 @@ pub async fn upload_file(args: &UploadArgs) -> Result<()> {
     let file_size = file_path.metadata()?.len();
     info!("[+] Uploading: {} ({:.2} MB)", file_path_str, file_size as f64 / 1024.0 / 1024.0);
     info!("[*] Base chunk size: {} bytes (jittered +/-20%)", args.chunk_size);
-    info!("[*] Streams: {}", args.streams);
+    info!("[*] Streams: {}", args.streams());
 
-    let chunks = split_file_into_chunks(file_path, args.chunk_size)?;
-    info!("[*] Split into {} chunks", chunks.len());
+    let existing = if resume_eligible {
+        UploadManifest::load(file_path).filter(|m| m.matches(file_path, file_size, &args.url))
+    } else {
+        None
+    };
+
+    let (chunks, mut manifest) = match existing {
+        Some(m) => {
+            info!(
+                "[*] Found resume state: {}/{} chunks already uploaded, verifying against source file...",
+                m.completed_count(),
+                m.chunks.len()
+            );
+            let chunks = split_file_with_layout(file_path, &m.chunks)?;
+            (chunks, m)
+        }
+        None => {
+            if !resume_eligible && args.strip_metadata {
+                debug!("[*] Resume disabled for this run (--strip-metadata uses a fresh temp file each run)");
+            }
+            let chunks = split_file_into_chunks(file_path, args.chunk_size)?;
+            let manifest = UploadManifest::fresh(file_path, file_size, &args.url, &chunks);
+            (chunks, manifest)
+        }
+    };
+    info!("[*] Split into {} chunks", manifest.chunks.len());
+
+    if resume_eligible {
+        manifest.save(file_path)?;
+    }
+
+    let pending_indices = manifest.pending_indices();
+    let pending_chunks: Vec<UploadChunk> = chunks
+        .into_iter()
+        .filter(|c| pending_indices.contains(&c.index))
+        .collect();
 
     let headers = parse_headers(&args.headers);
     let cookies = parse_cookies(&args.cookies);
     let schedule = parse_interval(&args.interval)?;
     info!("[*] Upload schedule: {:?}", schedule);
 
-    upload_chunks_parallel(args, chunks, headers, cookies, schedule).await?;
+    if pending_chunks.is_empty() {
+        info!("[+] All chunks already uploaded per resume state -- nothing to do.");
+    } else {
+        info!(
+            "[*] Uploading {} of {} chunk(s)",
+            pending_chunks.len(),
+            manifest.chunks.len()
+        );
+
+        let shared_manifest = if resume_eligible {
+            Some(Arc::new(Mutex::new(manifest)))
+        } else {
+            None
+        };
+
+        let upload_result = upload_chunks_parallel(
+            args,
+            pending_chunks,
+            headers,
+            cookies,
+            schedule,
+            shared_manifest.clone(),
+            file_path,
+        )
+        .await;
+
+        if let Err(e) = upload_result {
+            if shared_manifest.is_some() {
+                return Err(e.context(
+                    "upload incomplete -- resume state was saved, re-run the same command (same URL/file) to continue",
+                ));
+            }
+            return Err(e);
+        }
+    }
+
+    if resume_eligible {
+        UploadManifest::delete(file_path);
+    }
 
     if args.strip_metadata && file_path_str != args.file {
         let _ = std::fs::remove_file(&file_path_str);
@@ -115,45 +194,6 @@ async fn strip_file_metadata(file_path: &str) -> Result<String> {
     Ok(cleaned_path)
 }
 
-async fn verify_socks_isolation(socks_addr: &str) -> Result<()> {
-    info!("[*] Performing Tor SOCKS isolation validation check...");
-    let id_a = proxy::random_identity();
-    let id_b = proxy::random_identity();
-
-    let client_a = proxy::build_client(socks_addr, &id_a, Duration::from_secs(20), false)?;
-    let client_b = proxy::build_client(socks_addr, &id_b, Duration::from_secs(20), false)?;
-
-    let fetch_ip = |client: Client| async move {
-        client.get("https://api.ipify.org")
-            .send()
-            .await?
-            .text()
-            .await
-    };
-
-    let (ip_a, ip_b) = tokio::join!(
-        fetch_ip(client_a),
-        fetch_ip(client_b)
-    );
-
-    match (ip_a, ip_b) {
-        (Ok(a), Ok(b)) => {
-            let a = a.trim();
-            let b = b.trim();
-            if a == b {
-                warn!("[!] WARNING: Tor circuit isolation check failed. Both SOCKS credentials resolved to IP: {}", a);
-                warn!("[!] Ensure that 'IsolateSOCKSAuth' is configured inside your torrc.");
-            } else {
-                info!("[+] Tor circuit isolation check passed: SOCKS identities mapped to different exit IPs.");
-            }
-        }
-        _ => {
-            warn!("[!] SOCKS isolation self-test could not complete (destination server offline or unreachable). Proceeding...");
-        }
-    }
-    Ok(())
-}
-
 fn split_file_into_chunks(path: &Path, base_chunk_size: u64) -> Result<Vec<UploadChunk>> {
     let mut file = File::open(path)?;
     let mut chunks = Vec::new();
@@ -180,6 +220,29 @@ fn split_file_into_chunks(path: &Path, base_chunk_size: u64) -> Result<Vec<Uploa
         });
         offset += bytes_read as u64;
         index += 1;
+    }
+
+    Ok(chunks)
+}
+
+fn split_file_with_layout(
+    path: &Path,
+    layout: &[crate::upload_resume::UploadChunkState],
+) -> Result<Vec<UploadChunk>> {
+    let mut file = File::open(path)?;
+    let mut chunks = Vec::with_capacity(layout.len());
+
+    for cs in layout {
+        file.seek(SeekFrom::Start(cs.offset))?;
+        let mut buffer = vec![0u8; cs.size];
+        file.read_exact(&mut buffer)
+            .map_err(|e| anyhow!("source file no longer matches resume state (chunk {}): {}", cs.index, e))?;
+        chunks.push(UploadChunk {
+            index: cs.index,
+            data: Bytes::from(buffer),
+            offset: cs.offset,
+            size: cs.size,
+        });
     }
 
     Ok(chunks)
@@ -278,11 +341,14 @@ async fn upload_chunks_parallel(
     headers: Vec<(String, String)>,
     cookies: Vec<String>,
     schedule: Schedule,
+    manifest: Option<Arc<Mutex<UploadManifest>>>,
+    file_path: &Path,
 ) -> Result<()> {
     use tokio::sync::Semaphore;
     use tokio::task::JoinSet;
 
-    let semaphore = Arc::new(Semaphore::new(args.streams));
+    let streams = args.streams();
+    let semaphore = Arc::new(Semaphore::new(streams));
     let mut set = JoinSet::new();
 
     {
@@ -292,12 +358,13 @@ async fn upload_chunks_parallel(
 
     let total_chunks = chunks.len();
     let mut uploaded = 0;
+    let mut failed = 0;
 
     let mut persistent_clients = Vec::new();
     if args.reuse_connections {
-        for _ in 0..args.streams {
+        for _ in 0..streams {
             let identity = proxy::random_identity();
-            let client = proxy::build_client(&args.socks, &identity, Duration::from_secs(args.timeout), true)?;
+            let client = proxy::build_client(&args.socks(), &identity, Duration::from_secs(args.timeout()), true)?;
             persistent_clients.push(Arc::new(client));
         }
     }
@@ -312,7 +379,7 @@ async fn upload_chunks_parallel(
         let cookies_c = cookies.clone();
 
         let client = if args.reuse_connections {
-            let client_idx = i % args.streams;
+            let client_idx = i % streams;
             Some(persistent_clients[client_idx].clone())
         } else {
             None
@@ -362,26 +429,40 @@ async fn upload_chunks_parallel(
         }
 
         set.spawn(async move {
+            let index = chunk.index;
             let result = upload_single_chunk(&args_c, &chunk, &headers_c, &cookies_c, client).await;
             drop(permit);
-            result
+            (index, result)
         });
     }
 
     while let Some(res) = set.join_next().await {
         match res {
-            Ok(Ok(())) => {
+            Ok((index, Ok(()))) => {
                 uploaded += 1;
+                if let Some(m) = &manifest {
+                    let mut m = m.lock().await;
+                    m.mark_completed(index);
+                    if let Err(e) = m.save(file_path) {
+                        warn!("[!] could not persist upload resume state: {}", e);
+                    }
+                }
                 let progress = (uploaded as f64 / total_chunks as f64) * 100.0;
                 info!("[*] Upload progress: {:.1}% ({}/{})", progress, uploaded, total_chunks);
             }
-            Ok(Err(e)) => {
-                error!("[-] Chunk upload failed: {}", e);
+            Ok((index, Err(e))) => {
+                failed += 1;
+                error!("[-] Chunk {} upload failed: {}", index, e);
             }
             Err(e) => {
+                failed += 1;
                 error!("[-] Task panicked: {}", e);
             }
         }
+    }
+
+    if failed > 0 {
+        return Err(anyhow!("{} of {} chunk(s) failed to upload", failed, total_chunks));
     }
 
     Ok(())
@@ -395,12 +476,13 @@ async fn upload_single_chunk(
     client: Option<Arc<Client>>,
 ) -> Result<()> {
     let mut retries = 0;
-    while retries < args.retries {
+    let max_retries = args.retries();
+    while retries < max_retries {
         let active_client = match &client {
             Some(c) => c.as_ref().clone(),
             None => {
                 let identity = proxy::random_identity();
-                match proxy::build_client(&args.socks, &identity, Duration::from_secs(args.timeout), false) {
+                match proxy::build_client(&args.socks(), &identity, Duration::from_secs(args.timeout()), false) {
                     Ok(c) => c,
                     Err(e) => {
                         warn!("[!] Failed to build client: {}", e);
@@ -417,7 +499,7 @@ async fn upload_single_chunk(
             .mime_str("application/octet-stream")?;
 
         let mut form_fields = vec![
-            FormField::File(args.field_file.clone(), part),
+            FormField::File(args.field_file.clone(), Box::new(part)),
             FormField::Text(args.field_index.clone(), chunk.index.to_string()),
             FormField::Text(args.field_offset.clone(), chunk.offset.to_string()),
             FormField::Text(args.field_size.clone(), chunk.size.to_string()),
@@ -430,7 +512,7 @@ async fn upload_single_chunk(
         let mut form = Form::new();
         for field in form_fields {
             form = match field {
-                FormField::File(name, value) => form.part(name, value),
+                FormField::File(name, value) => form.part(name, *value),
                 FormField::Text(name, value) => form.text(name, value),
             };
         }
@@ -448,13 +530,26 @@ async fn upload_single_chunk(
         request = request.header("X-Request-ID", uuid::Uuid::new_v4().to_string());
         request = request.header("X-Timestamp", chrono::Utc::now().to_rfc3339());
 
+        // Permanent (non-retryable) failures: retrying with a new circuit
+        // won't change a server-side rejection.
         match request.send().await {
             Ok(resp) => {
-                if resp.status().is_success() {
+                let status = resp.status();
+                if status.is_success() {
                     debug!("[+] Chunk {} uploaded successfully", chunk.index);
                     return Ok(());
+                } else if status == reqwest::StatusCode::UNAUTHORIZED
+                    || status == reqwest::StatusCode::FORBIDDEN
+                    || status == reqwest::StatusCode::NOT_FOUND
+                {
+                    let text = resp.text().await.unwrap_or_default();
+                    return Err(anyhow!(
+                        "chunk {} permanent failure, not retrying: {} {}",
+                        chunk.index,
+                        status,
+                        text
+                    ));
                 } else {
-                    let status = resp.status();
                     let text = resp.text().await.unwrap_or_default();
                     warn!("[!] Upload failed with status {}: {}", status, text);
                     retries += 1;
@@ -477,5 +572,5 @@ async fn upload_single_chunk(
         sleep(Duration::from_secs(backoff)).await;
     }
 
-    Err(anyhow!("Failed to upload chunk {} after {} retries", chunk.index, args.retries))
+    Err(anyhow!("Failed to upload chunk {} after {} retries", chunk.index, max_retries))
 }

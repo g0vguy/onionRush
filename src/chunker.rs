@@ -67,13 +67,22 @@ pub fn plan_chunks(size: u64, count: usize) -> Vec<Chunk> {
     chunks
 }
 
-pub fn plan_chunks_by_size(size: u64, chunk_size_mb: u64) -> Vec<Chunk> {
+
+pub fn plan_chunks_by_size(size: u64, chunk_size_mb: u64) -> Result<Vec<Chunk>> {
+    if chunk_size_mb == 0 {
+        return Err(anyhow!("--chunk-size-mb must be greater than 0"));
+    }
+
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+
     let chunk_size = chunk_size_mb * 1024 * 1024;
-    let count = (size + chunk_size - 1) / chunk_size;
-    
+    let count = size.div_ceil(chunk_size);
+
     let mut chunks = Vec::new();
     let mut offset = 0u64;
-    
+
     for i in 0..count {
         let start = offset;
         let end = (offset + chunk_size - 1).min(size - 1);
@@ -84,6 +93,11 @@ pub fn plan_chunks_by_size(size: u64, chunk_size_mb: u64) -> Vec<Chunk> {
         });
         offset = end + 1;
     }
-    
-    chunks
+
+    Ok(chunks)
+}
+
+
+pub fn plan_work_units(size: u64, unit_size_mb: u64) -> Result<Vec<Chunk>> {
+    plan_chunks_by_size(size, unit_size_mb)
 }

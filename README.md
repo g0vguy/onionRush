@@ -5,7 +5,7 @@ Parallel multi-circuit downloader and uploader over Tor for high-speed anonymous
 [![Rust](https://img.shields.io/badge/Rust-1.70%2B-orange.svg)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Tor](https://img.shields.io/badge/Tor-Compatible-purple.svg)](https://www.torproject.org/)
-[![Version](https://img.shields.io/badge/version-1.1.0-green.svg)](https://github.com/g0vguy/onionRush)
+[![Version](https://img.shields.io/badge/version-1.2.0-green.svg)](https://github.com/g0vguy/onionRush)
 
 ## Features
 
@@ -20,6 +20,12 @@ Parallel multi-circuit downloader and uploader over Tor for high-speed anonymous
 - **Flexible Chunking**: Fixed chunk count or custom chunk size in MB
 - **Config File**: Set default socks/circuits/retries/timeout/chunk-size/user-agent via `--config` or `~/.onionrush.toml`
 - **Quiet Mode**: `-q, --quiet` suppresses progress bars and informational output, leaving only the final result and errors
+- **Fail-Fast on Permanent Errors**: A chunk that gets a 401/403/404 back stops retrying immediately instead of burning the full `--retries` budget with backoff
+- **Adaptive Work-Stealing**: `--adaptive` splits the file into many small work units pulled from a shared queue by a fixed pool of `--circuits` workers, so faster circuits naturally pick up more work instead of being paired 1:1 with a static chunk
+- **Isolation Self-Test**: `--verify-isolation` opens two SOCKS identities and confirms they resolve to different exit IPs before downloading
+- **Batch Downloads**: `--input-list <file>` downloads many URLs sequentially (one per line), with `--output-dir` and a pass/fail summary at the end
+- **Post-Download Hook**: `--exec "<cmd>"` runs a command (with `{file}` substituted) after a successful download
+- **Safe Interrupts**: Ctrl+C prints a clear resume message instead of leaving you guessing whether it's safe to stop
 
 ### Upload
 - **Parallel Uploads**: Chunked multipart upload across multiple Tor streams
@@ -31,6 +37,10 @@ Parallel multi-circuit downloader and uploader over Tor for high-speed anonymous
 - **Custom Form Fields**: Configurable multipart field names with optional randomised field ordering
 - **Connection Reuse**: Optional persistent HTTP connections per stream for compatible endpoints
 - **Exponential Backoff**: Automatic retry with jittered backoff on failure
+- **Fail-Fast on Permanent Errors**: A 401/403/404 response stops retrying that chunk immediately
+- **Resume Support**: Interrupted uploads resume from the last acknowledged chunk, using the exact chunk layout from the first attempt
+- **Config File**: Set default socks/streams/retries/timeout/interval via `--config` (shares the same TOML file as download, under an `[upload]` table)
+- **Quiet Mode**: `-q, --quiet` suppresses informational logging
 
 ## How It Works
 
@@ -92,16 +102,23 @@ Commands:
 
 ```bash
 onionRush download [OPTIONS] <URL>
+onionRush download [OPTIONS] --input-list <FILE>
 ```
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `-o, --output <PATH>` | Output file path | Filename from URL |
+| `-o, --output <PATH>` | Output file path (single-URL mode only) | Filename from URL |
+| `--input-list <FILE>` | Text file with one URL per line (`#` comments allowed) for batch downloads. Mutually exclusive with a positional `<URL>` | None |
+| `--output-dir <DIR>` | Directory to write files into when using `--input-list` | Current directory |
 | `-n, --circuits <NUM>` | Number of parallel circuits/chunks | 8 (or `--config`) |
 | `--socks <ADDR>` | Tor SOCKS5 proxy address | 127.0.0.1:9050 (or `--config`) |
-| `-r, --retries <NUM>` | Retries per chunk, with jittered exponential backoff between attempts | 4 (or `--config`) |
+| `-r, --retries <NUM>` | Retries per chunk, with jittered exponential backoff between attempts. A 401/403/404 response skips the remaining retries for that chunk immediately, since the server is refusing the request rather than the network dropping it | 4 (or `--config`) |
 | `-t, --timeout <SEC>` | Per-request timeout in seconds | 120 (or `--config`) |
 | `--chunk-size-mb <MB>` | Chunk size in MB (overrides `--circuits`) | Auto (or `--config`) |
+| `--adaptive` | Work-stealing scheduler: split the file into small work units and let a pool of `--circuits` workers pull from a shared queue, instead of one static chunk per circuit | Disabled |
+| `--work-unit-mb <MB>` | Work-unit size in `--adaptive` mode (`--chunk-size-mb` is used instead if both are set) | 8 |
+| `--verify-isolation` | Run an isolation self-test (two SOCKS identities, compare exit IPs) before downloading | Disabled |
+| `--exec <CMD>` | Run this command after a successful download; `{file}` is replaced with the output path | None |
 | `-H, --header <KEY: VALUE>` | Extra request header (repeatable) | None |
 | `--cookie <VALUE>` | Cookie string, e.g. `session=abc` (repeatable) | None |
 | `--user-agent <UA>` | Override the User-Agent header | Random (or `--config`) |
@@ -143,11 +160,30 @@ onionRush download http://example.onion/file.zip --config ~/.onionrush.toml -n 3
 
 # Quiet mode for scripts/cron — only the final result or an error is printed
 onionRush download http://example.onion/file.zip -q
+
+# Adaptive scheduling: 12 workers pulling 16 MB work units off a shared queue
+onionRush download http://example.onion/bigfile.iso --adaptive -n 12 --work-unit-mb 16
+
+# Verify circuit isolation before starting
+onionRush download http://example.onion/file.zip --verify-isolation
+
+# Run a command after the download finishes
+onionRush download http://example.onion/file.zip --exec "sha256sum {file}"
+
+# Batch download every URL in a list, into a directory
+onionRush download --input-list urls.txt --output-dir ./downloads -n 8
+```
+
+`urls.txt` is one URL per line; blank lines and lines starting with `#` are ignored:
+```
+# mirrors
+http://example1.onion/file.zip
+http://example2.onion/file.zip
 ```
 
 #### Config File
 
-`--config <PATH>` (or `~/.onionrush.toml` if present and no `--config` is given) sets defaults for `socks`, `circuits`, `retries`, `timeout`, `chunk_size_mb`, and `user_agent`. Any flag passed on the command line always overrides the config file.
+`--config <PATH>` (or `~/.onionrush.toml` if present and no `--config` is given) sets defaults for `socks`, `circuits`, `retries`, `timeout`, `chunk_size_mb`, and `user_agent`. Any flag passed on the command line always overrides the config file. Upload-specific defaults (`streams`, `interval`, `session_pause_chance`, and optional per-command overrides of `socks`/`retries`/`timeout`) live under an `[upload]` table in the same file — see [Upload](#upload) below.
 
 ```toml
 # ~/.onionrush.toml
@@ -157,6 +193,12 @@ retries = 6
 timeout = 180
 chunk_size_mb = 512
 user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+
+[upload]
+streams = 8
+interval = "rand:mean=20,jitter=10"
+# socks/retries/timeout here override the top-level values above,
+# only for the upload command
 ```
 
 ---
@@ -171,10 +213,13 @@ onionRush upload [OPTIONS] <URL> --file <FILE> <CHUNK_SIZE>
 |--------|-------------|---------|
 | `-f, --file <PATH>` | File to upload | *(required)* |
 | `<CHUNK_SIZE>` | Chunk size in bytes | *(required)* |
-| `-n, --streams <NUM>` | Number of parallel upload streams | 4 |
-| `--socks <ADDR>` | Tor SOCKS5 proxy address | 127.0.0.1:9050 |
-| `-r, --retries <NUM>` | Retries per chunk | 3 |
-| `-t, --timeout <SEC>` | Per-request timeout in seconds | 60 |
+| `-n, --streams <NUM>` | Number of parallel upload streams | 4 (or `--config`) |
+| `--socks <ADDR>` | Tor SOCKS5 proxy address | 127.0.0.1:9050 (or `--config`) |
+| `-r, --retries <NUM>` | Retries per chunk. A 401/403/404 response skips remaining retries for that chunk immediately | 3 (or `--config`) |
+| `-t, --timeout <SEC>` | Per-request timeout in seconds | 60 (or `--config`) |
+| `--config <PATH>` | Path to a TOML config file. Falls back to `~/.onionrush.toml` if present. See [Config File](#config-file) | None |
+| `-q, --quiet` | Suppress informational logging; only warnings, errors, and the final result print | Disabled |
+| `--no-resume` | Ignore any existing resume state for this file and start over | Disabled |
 | `--interval <SPEC>` | Delay between chunks: `rand`, `rand:mean=<s>,jitter=<s>`, or integer seconds | None |
 | `--session-pause-chance <0.0-1.0>` | Probability of injecting a session-level gap between chunks | None |
 | `--session-pause-min <SEC>` | Minimum session gap duration | 60 |
@@ -212,7 +257,13 @@ onionRush upload http://example.onion/upload --file archive.zip 10485760 \
   --reuse-connections \
   --randomize-fields \
   --skip-isolation-check
+
+# Interrupted? Just re-run the same command -- already-uploaded chunks are
+# skipped automatically. Add --no-resume to force a clean restart instead.
+onionRush upload http://example.onion/upload --file secret.zip 10485760
 ```
+
+Uploads are resumable by default: a sidecar `<file>.onionrush-upload-resume.json` tracks which chunks the server has already acknowledged, using the exact byte layout from the first attempt (so a resumed run doesn't re-jitter chunk boundaries and lose track of what was already sent). Resume is skipped when `--strip-metadata` is used, since that produces a differently-named temp file on every run. The sidecar is deleted automatically once the upload completes.
 
 ---
 
@@ -254,6 +305,8 @@ With `-q, --quiet`:
 5. **Upload Pacing**: Use `--interval rand:mean=20,jitter=10` to blend into normal traffic patterns
 6. **Repeated Runs**: If you always use the same `--circuits`/`--socks`/`--timeout`, put them in `~/.onionrush.toml` instead of retyping flags every time
 
+7. **Uneven circuit speeds**: If some circuits are consistently much slower than others (common with Tor), try `--adaptive` so idle workers pick up more work instead of waiting on whichever chunk landed on the slow circuit
+
 ## Troubleshooting
 
 ### "failed to reach target host - is it online and is the SOCKS proxy reachable?"
@@ -261,6 +314,17 @@ With `-q, --quiet`:
 - Confirm Tor is running: `systemctl status tor` (Linux) or check Windows services
 - Verify SOCKS address matches `torrc` (default `127.0.0.1:9050`)
 - Confirm the target is reachable via Tor Browser first
+
+### A chunk fails immediately with "permanent failure, not retrying"
+
+- The server returned 401, 403, or 404 for that byte range -- retrying with a new circuit won't change a server-side rejection, so onionRush stops burning retries on it right away
+- Check that any `-H "Authorization: ..."` / `--cookie` you're passing is still valid
+- Confirm the URL is still correct and the resource hasn't been removed
+
+### Interrupted with Ctrl+C
+
+- That's safe: resume state is only ever written for chunks that finished downloading/uploading *and* passed integrity verification, so nothing gets marked done prematurely
+- Re-run the exact same command (same URL/file, same `--output`/`--circuits` or `--chunk-size-mb`) to pick up where it left off
 
 ### Chunks timing out or stalling
 
